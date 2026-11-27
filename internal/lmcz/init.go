@@ -7,42 +7,61 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"strings"
 
-	"github.com/dr2cc/golmv/internal/scanner"
+	"github.com/dr2cc/golmv/internal/report"
 )
 
 // Init — публичный метод. Он координирует процесс: проверяет статус
 // и при необходимости выполняет инициализацию, переиспользуя логику Check.
 func (c *CzClient) Init(ctx context.Context) error {
 	// 1. Делаем предварительную проверку статуса.
-	// Метод Check сам разберется: сканировать сеть или брать жесткий Host,
-	// очистит префиксы, сделает GET-запрос и вернет строковый статус.
-	checkResult, err := c.Status(ctx)
+	// Здесь создаем план (tracker) проверки. Он такой: find / status / token (отправка токена).
+	// c.onStep==nil, так мы приравниваем nil ожидающий параметр emit
+	// emit— это коллбэк-функция (Func), которая оповещает внешний интерфейс (окно) об изменении статуса шагов
+	// В cli нам статусы не нужны (emit==nil)
+	// [GUI-рефакторинг] Вместо c.Status(ctx) вызываем его две части по отдельности:
+	// адрес находим один раз (resolveHostPort) и запоминаем в hostPort,
+	// а затем используем его и для проверки статуса, и для отправки токена (шаг 3).
+	// Раньше на шаге 3 вызывался getTargetHostPort(), который при пустом Host
+	// сканировал подсеть второй раз. Текст ошибок для пользователя остался прежним.
+	//
+	// [GUI-статусы] Части вызываются через обертки findServer / queryStatus (steps.go),
+	// чтобы GUI видел итог каждого шага. В CLI шаги никуда не отправляются.
+	steps := report.NewTracker(c.onStep, stepFind, stepStatus, stepToken)
+
+	hostPort, err := c.findServer(steps)
 	if err != nil {
 		return fmt.Errorf("предварительная проверка статуса перед инициализацией неудачна: %w", err)
 	}
 
-	fmt.Printf("LMCZ server response: (%d) status: %s\n", checkResult.HttpCode, checkResult.Status)
+	checkResult, err := c.queryStatus(ctx, steps, hostPort)
+	if err != nil {
+		return fmt.Errorf("предварительная проверка статуса перед инициализацией неудачна: %w", err)
+	}
+
+	// [GUI-рефакторинг] Здесь и ниже fmt.Printf/Println заменены на fmt.Fprintf/Fprintln(c.out, ...),
+	// чтобы вывод можно было перенаправить в GUI. В CLI c.out == os.Stdout, текст тот же.
+	fmt.Fprintf(c.out, "LMCZ server response: (%d) status: %s\n", checkResult.HttpCode, checkResult.Status)
 
 	// 2. Бизнес-логика: отправляем токен только если сервер не настроен
 	if checkResult.Status != "not_configured" {
-		fmt.Println("Сервер LMCZ уже настроен. Отправка токена инициализации не требуется.")
+		fmt.Fprintln(c.out, "Сервер LMCZ уже настроен. Отправка токена инициализации не требуется.")
+		steps.Done(StepToken, report.Skipped, "не требуется: сервер уже настроен")
 		return nil
 	}
 
-	fmt.Println("Server not configured. Sending token....")
+	fmt.Fprintln(c.out, "Server not configured. Sending token....")
 
 	// 3. Вызываем приватный метод для отправки токена.
-	// Так как в Check мы уже гарантированно проверили адрес, мы можем вызвать
-	// вспомогательную функцию для получения правильного hostPort, чтобы не сканировать сеть дважды.
-	hostPort := c.getTargetHostPort()
+	// [GUI-рефакторинг] hostPort уже найден на шаге 1 — повторного сканирования нет.
+	steps.Start(StepToken)
 	if err := c.sendToken(ctx, hostPort); err != nil {
+		steps.Done(StepToken, report.Fail, err.Error())
 		return err
 	}
+	steps.Done(StepToken, report.OK, "токен принят сервером")
 
 	return nil
 }
@@ -112,22 +131,8 @@ func (c *CzClient) sendToken(ctx context.Context, hostPort string) error {
 	return nil
 }
 
-// ❗ Этот метод при GUI-рефакторинге удаляют. Причина:
+// [GUI-рефакторинг] Здесь был метод getTargetHostPort().
+// Этот метод при GUI-рефакторинге удаляют. Причина:
 // - при пустом Host он запускал ScanSubnet второй раз (сначала в Status, потом здесь);
 // - при заданном Host дублировал urlutil.JoinHostPort, но без порта по умолчанию.
 // Теперь Init получает адрес один раз через resolveHostPort() (см. status.go).
-//
-// Вспомогательный приватный метод, чтобы не дублировать логику склейки хоста и порта
-func (c *CzClient) getTargetHostPort() string {
-	if c.cfg.Host == "" {
-		// Если хост пустой, значит на этапе Check мы сканировали сеть.
-		// Чтобы не запускать ScanSubnet повторно (это долго), сканер должен уметь
-		// возвращать кешированный или первый найденный результат, либо
-		// (если ScanSubnet быстрый) вызываем его:
-		return scanner.ScanSubnet(c.cfg.Subnet, c.cfg.Port, c.cfg.ScannerTimeout)
-	}
-
-	cleanHost := strings.TrimPrefix(c.cfg.Host, "http://")
-	cleanHost = strings.TrimPrefix(cleanHost, "https://")
-	return net.JoinHostPort(cleanHost, c.cfg.Port)
-}

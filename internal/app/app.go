@@ -54,8 +54,15 @@ func Run(cfg config.Config) error {
 		return nil
 	}
 
-	// ❗ golm --> golmv
-	// 16.11.26 Закончил сравнение на этом этапе
+	// ❗ golm --> golmv  “слияние” закончено?
+	// 27.11.26 Закончил слияние на этом этапе
+	// Не инициализировал ЛМЧЗ, но видимо это связано с неинициализируемой версией.
+	// Ошибка:
+	// App response: unexpected status code: (503) errorCode: 5032, reason:
+	// exit status 1
+	// Добавить в обрабатываемые ошибки??!
+	//
+	// Проверить на рабочей.
 	//
 	// Эндпойнт /init
 	if cfg.LaunchLmczInit {
